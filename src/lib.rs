@@ -558,6 +558,34 @@ export!(OcamlParser);
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn compliance_process(source: &str) -> String {
+        OcamlParser::process(source.to_string(), "ocaml".to_string(), String::new())
+    }
+
+    fn compliance_detect(filename: &str, content: &str) -> String {
+        OcamlParser::detect_language(filename.to_string(), content.to_string())
+    }
+
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: compliance_process,
+        detect_fn: compliance_detect,
+        detect_cases: [
+            ("example.ml", "", "ocaml"),
+            ("example.mli", "", "ocaml"),
+            ("notes.unrecognised-extension", "", ""),
+        ],
+        grammar_id: "ocaml",
+        language_ids: ["ocaml"],
+        samples: [
+            &OcamlParser::example("ocaml".to_string()).old,
+            &OcamlParser::example("ocaml".to_string()).new,
+        ],
+        exported_grammar_id: OcamlParser::grammar_id,
+        exported_language_ids: OcamlParser::language_ids,
+    }
+
     #[test]
     fn value_body_uses_actual_source_columns() {
         let before = "let answer = 41\\n";
@@ -579,8 +607,6 @@ mod tests {
                 > before_rhs["position"]["start_col"].as_u64().unwrap()
         );
     }
-
-    use super::*;
 
     fn labels_by_type(node: &SemanticNode, node_type: &str, labels: &mut Vec<String>) {
         if node.node_type == node_type {
