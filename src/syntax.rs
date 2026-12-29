@@ -106,10 +106,58 @@ impl Part {
 
 /// The parts of the file under `root`, which has no syntax error.
 pub(crate) fn definitions(root: Node<'_>, tokens: &[Token]) -> Vec<SemanticNode> {
+    let tokens = &split_symbols(root, tokens);
     let reader = Reader { tokens, structured: structured(root) };
     let mut parts = Vec::new();
     reader.parts_from(root, 0, 0, &mut parts);
     parts.into_iter().enumerate().map(|(index, part)| part.into_semantic(format!("0.{index}"))).collect()
+}
+
+/// The tokens, with a run of symbols cut where the grammar starts a new node: `=!` in
+/// `let x =!r` is an `=` and a `!`. Otherwise the `!` would be in no node.
+fn split_symbols(root: Node<'_>, tokens: &[Token]) -> Vec<Token> {
+    let mut starts = HashSet::new();
+    let mut cursor = root.walk();
+    'tree: loop {
+        let start = cursor.node().start_position();
+        starts.insert((start.row as u32, start.column as u32));
+        if !cursor.goto_first_child() {
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    break 'tree;
+                }
+            }
+        }
+    }
+    // Not a literal: `{|->|}` is one token whatever is in it.
+    let is_symbols = |text: &str| {
+        !(text.starts_with('{') && text.ends_with('}'))
+            && text.bytes().all(|byte| byte.is_ascii_punctuation() && byte != b'"' && byte != b'\'')
+    };
+    let mut out = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let mut from = 0;
+        if is_symbols(&token.text) {
+            for cut in 1..token.text.len() {
+                if starts.contains(&(token.line, token.col + cut as u32)) {
+                    out.push(part_of(token, from..cut));
+                    from = cut;
+                }
+            }
+        }
+        out.push(if from == 0 { token.clone() } else { part_of(token, from..token.text.len()) });
+    }
+    out
+}
+
+/// The bytes `range` of a token on one line.
+fn part_of(token: &Token, range: Range<usize>) -> Token {
+    Token {
+        col: token.col + range.start as u32,
+        end_col: token.col + range.end as u32,
+        text: token.text[range].to_string(),
+        ..token.clone()
+    }
 }
 
 /// The nodes that are a structure or have one inside.
@@ -363,8 +411,8 @@ impl Reader<'_> {
         }
         if let Some(body) = body {
             let code = self.range(body);
-            // The token before the body is its `=`.
-            children.extend(self.leaf("value_head", head..code.start.saturating_sub(1).max(head)));
+            let equals = code.start > head && self.tokens[code.start - 1].text == "=";
+            children.extend(self.leaf("value_head", head..code.start.max(head) - usize::from(equals)));
             children.extend(self.body("value_body", body, depth));
             children.extend(self.leaf("ocaml_statement", code.end..range.end));
         } else {

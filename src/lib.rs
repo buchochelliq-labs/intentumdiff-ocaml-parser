@@ -1006,6 +1006,7 @@ recursive_value a
         let tags = "val f : [ `Ok of int |   `Eof ]\n";
         assert_preserved("val f : [`Ok of int | `Eof]\n", tags);
         assert_eq!(find(&root_of(tags), "declaration_body").unwrap().label, "[`Ok of int | `Eof]");
+        assert_preserved("let x =!r\n", "let x = !r\n");
         assert_preserved("let f = function A -> 1 | B -> 2\n", "let f = function\n  | A -> 1\n  | B -> 2\n");
     }
 
@@ -1078,6 +1079,13 @@ module M
             ("class c = object method m = 1 end\n", "class c = object method private m = 1 end\n"),
             ("let a = (b : t)\n", "let a = (b :> t)\n"),
             ("let a = b [@inline]\n", "let a = b\n"),
+            // `=!` is one token for `lex` and two for the grammar.
+            ("let x =!r\n", "let x = r\n"),
+            ("let x =~-r\n", "let x = r\n"),
+            ("let x = {|->|}\n", "let x = {| -> |}\n"),
+            ("let x = {|;;|}\n", "let x = {|;|}\n"),
+            ("let f () = x.a <-!r\n", "let f () = x.a <- r\n"),
+            ("class c = object method m =!r end\n", "class c = object method m = r end\n"),
         ] {
             for source in [old, new] {
                 assert!(parse_syntax(source, "a.ml").is_some(), "{source}");
