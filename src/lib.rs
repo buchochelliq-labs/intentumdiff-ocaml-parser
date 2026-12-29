@@ -388,7 +388,7 @@ fn canonical(tokens: &[Token]) -> String {
         if idx > 0 {
             let prev = tokens[idx - 1].text.as_str();
             let cur = token.text.as_str();
-            let tight_after = matches!(prev, "(" | "[" | "[|" | "{") && !cur.starts_with('*');
+            let tight_after = matches!(prev, "(" | "[" | "[|" | "{" | "`") && !cur.starts_with('*');
             let tight_before =
                 matches!(cur, ")" | "]" | "|]" | "}" | "," | ";" | ";;") && !prev.ends_with('*');
             if !tight_after && !tight_before {
@@ -1003,6 +1003,9 @@ recursive_value a
             "let total\n    items =\n  let sum =\n    add 0\n      items\n  in\n  if sum > 1\n  then log sum\n  else begin\n    log 0;\n    stop ()\n  end\n;;\n",
         );
         assert_preserved("type t = {a : int; b : string}\n", "type t =\n  { a : int\n  ; b : string\n  }\n");
+        let tags = "val f : [ `Ok of int |   `Eof ]\n";
+        assert_preserved("val f : [`Ok of int | `Eof]\n", tags);
+        assert_eq!(find(&root_of(tags), "declaration_body").unwrap().label, "[`Ok of int | `Eof]");
         assert_preserved("let f = function A -> 1 | B -> 2\n", "let f = function\n  | A -> 1\n  | B -> 2\n");
     }
 
