@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
-description = "Lightweight OCaml full-parse parser plugin for IntentumDiff"
+description = "OCaml full-parse parser plugin for IntentumDiff"
 
 [lib]
 crate-type = ["cdylib"]
@@ -12,6 +12,10 @@ crate-type = ["cdylib"]
 [dependencies]
 intentumdiff-plugin-sdk = { git = "https://github.com/buchochelliq-labs/intentumdiff-plugin-sdk", tag = "v0.0.3-beta.1" }
 serde_json = "1"
+tree-sitter = "0.25"
+# https://github.com/tree-sitter/tree-sitter-ocaml, commit 6902a86ab5b3b80c622030210aae2d8cb95eb775
+# (MIT), vendored in patches/tree-sitter-ocaml.
+tree-sitter-ocaml = "=0.25.0"
 wit-bindgen = { version = "0.57", default-features = false, features = ["std", "macros"] }
 
 [dev-dependencies]
@@ -33,6 +37,8 @@ debug = false
 
 # Patch out or stabilize build scripts (vendored from the monorepo's crates/patches).
 [patch.crates-io]
+tree-sitter = { path = "patches/tree-sitter" }
+tree-sitter-ocaml = { path = "patches/tree-sitter-ocaml" }
 quote = { path = "patches/quote" }
 zmij = { path = "patches/zmij" }
 serde_core = { path = "patches/serde_core" }

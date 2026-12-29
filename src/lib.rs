@@ -1,3 +1,5 @@
+mod syntax;
+
 use intentumdiff_plugin_sdk::tree::{SemanticNode, SemanticNodeBuilder};
 
 wit_bindgen::generate!({
@@ -48,11 +50,34 @@ fn detect_language_impl(filename: &str, _content: &str) -> String {
     }
 }
 
-fn parse_ocaml(source: &str) -> String {
-    let tokens = lex(source);
-    let mut children = Vec::new();
-    let total_lines = source.lines().count().saturating_sub(1) as u32;
+/// The syntax tree of `source`, if the grammar for `filename` reads it without an error. Text
+/// whose name does not say if it is an interface may be either.
+fn parse_syntax(source: &str, filename: &str) -> Option<tree_sitter::Tree> {
+    let (code, interface) = (
+        tree_sitter_ocaml::LANGUAGE_OCAML,
+        tree_sitter_ocaml::LANGUAGE_OCAML_INTERFACE,
+    );
+    let filename = filename.to_lowercase();
+    let grammars = if filename.ends_with(".mli") {
+        vec![interface]
+    } else if filename.ends_with(".ml") {
+        vec![code]
+    } else {
+        vec![code, interface]
+    };
+    grammars.into_iter().find_map(|grammar| {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&grammar.into()).ok()?;
+        parser
+            .parse(source, None)
+            .filter(|tree| !tree.root_node().has_error())
+    })
+}
 
+/// One node for each line. For a file with syntax errors, where the grammar does not say what
+/// belongs together.
+fn line_nodes(tokens: &[Token]) -> Vec<SemanticNode> {
+    let mut children = Vec::new();
     let mut start = 0;
     while start < tokens.len() {
         let line = tokens[start].line;
@@ -66,6 +91,28 @@ fn parse_ocaml(source: &str) -> String {
         }
         start = end;
     }
+    children
+}
+
+#[cfg(test)]
+fn parse_ocaml(source: &str) -> String {
+    parse_named(source, "")
+}
+
+fn parse_named(source: &str, filename: &str) -> String {
+    let tokens = lex(source);
+    let total_lines = source.lines().count().saturating_sub(1) as u32;
+    let children = match parse_syntax(source, filename) {
+        Some(tree) => syntax::definitions(tree.root_node(), &tokens),
+        None => {
+            // The engine then shows the change as text and says that the syntax is incomplete.
+            let mut children = line_nodes(&tokens);
+            let id = format!("0.{}", children.len());
+            let hash = stable_hash("ERROR", "", &[]);
+            children.push(SemanticNodeBuilder::new(&id, "ERROR", "", 0, 0, total_lines, 0, hash).build());
+            children
+        }
+    };
 
     let root = SemanticNodeBuilder::new(
         "0",
@@ -341,7 +388,7 @@ fn canonical(tokens: &[Token]) -> String {
         if idx > 0 {
             let prev = tokens[idx - 1].text.as_str();
             let cur = token.text.as_str();
-            let tight_after = matches!(prev, "(" | "[" | "[|" | "{") && !cur.starts_with('*');
+            let tight_after = matches!(prev, "(" | "[" | "[|" | "{" | "`") && !cur.starts_with('*');
             let tight_before =
                 matches!(cur, ")" | "]" | "|]" | "}" | "," | ";" | ";;") && !prev.ends_with('*');
             if !tight_after && !tight_before {
@@ -533,8 +580,8 @@ impl Guest for OcamlParser {
         }
     }
 
-    fn process(input: String, _language: String, _filename: String) -> String {
-        parse_ocaml(&input)
+    fn process(input: String, _language: String, filename: String) -> String {
+        parse_named(&input, &filename)
     }
 
     fn trivia_node_types() -> Vec<String> {
@@ -883,5 +930,219 @@ val save : user -> unit
         // A `'"'` character literal in a comment is not a string quote either.
         let root = root_of("(* '\"' *)\nlet answer = 41\n");
         assert_eq!(find(&root, "value_body").unwrap().label, "41");
+    }
+
+    /// The tree as lines of `type label`, two spaces for each level.
+    fn outline(source: &str) -> String {
+        fn walk(node: &SemanticNode, depth: usize, out: &mut String) {
+            for child in &node.children {
+                let indent = "  ".repeat(depth);
+                out.push_str(&format!("{indent}{} {}\n", child.node_type, child.label));
+                walk(child, depth + 1, out);
+            }
+        }
+        let mut out = String::new();
+        walk(&root_of(source), 0, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_body_on_the_next_lines_belongs_to_its_definition() {
+        assert_eq!(
+            outline("let first a =\n  log a;\n  a + 1\n\nlet second a =\n  let b = a in\n  b * 2\n"),
+            "\
+function_definition first
+  parameters parameters
+    parameter a
+  value_body value_body
+    ocaml_statement log a
+    ocaml_statement a + 1
+function_definition second
+  parameters parameters
+    parameter a
+  value_body value_body
+    value b
+      value_body a
+    ocaml_statement b * 2
+"
+        );
+    }
+
+    #[test]
+    fn a_binding_with_parameters_is_a_function() {
+        assert_eq!(
+            outline("let rec f x ~y : int = 1 and g = function A -> 2\nlet rec a = b\n"),
+            "\
+function_definition f
+  declaration_modifiers rec
+  parameters parameters
+    parameter x
+    parameter ~y
+  value_head : int
+  value_body 1
+function_definition g
+  declaration_modifiers and
+  value_body value_body
+    function_expression function_expression
+      match_case A
+        ocaml_statement 2
+recursive_value a
+  value_body b
+"
+        );
+        // The node of a keyword covers that keyword only.
+        let root = root_of("let rec f x = x\n");
+        let position = find(&root, "declaration_modifiers").unwrap().position.clone();
+        assert_eq!((position.start_col, position.end_col), (4, 7));
+    }
+
+    #[test]
+    fn layout_does_not_change_the_tree() {
+        assert_preserved(
+            "let total items = let sum = add 0 items in if sum > 1 then log sum else begin log 0; stop () end\n",
+            "let total\n    items =\n  let sum =\n    add 0\n      items\n  in\n  if sum > 1\n  then log sum\n  else begin\n    log 0;\n    stop ()\n  end\n;;\n",
+        );
+        assert_preserved("type t = {a : int; b : string}\n", "type t =\n  { a : int\n  ; b : string\n  }\n");
+        let tags = "val f : [ `Ok of int |   `Eof ]\n";
+        assert_preserved("val f : [`Ok of int | `Eof]\n", tags);
+        assert_eq!(find(&root_of(tags), "declaration_body").unwrap().label, "[`Ok of int | `Eof]");
+        assert_preserved("let x =!r\n", "let x = !r\n");
+        assert_preserved("let f = function A -> 1 | B -> 2\n", "let f = function\n  | A -> 1\n  | B -> 2\n");
+    }
+
+    #[test]
+    fn cases_branches_fields_and_modules_have_their_own_nodes() {
+        assert_eq!(
+            outline("let f x = match x with Some y when y > 0 -> y | _ -> 0\n"),
+            "\
+function_definition f
+  parameters parameters
+    parameter x
+  value_body value_body
+    match_expression match_expression
+      ocaml_statement x
+      match_case Some y when y > 0
+        ocaml_statement y
+      match_case _
+        ocaml_statement 0
+"
+        );
+        assert_eq!(
+            outline("type t = { mutable a : int }\nand u = A | B of t\n"),
+            "\
+type t
+  declaration_body declaration_body
+    record_declaration record_declaration
+      record_field a
+        declaration_modifiers mutable
+        declaration_body : int
+type u
+  declaration_modifiers and
+  declaration_body declaration_body
+    variant_declaration variant_declaration
+      variant_constructor A
+      variant_constructor B
+        declaration_body of t
+"
+        );
+        assert_eq!(
+            outline("module M (X : S) : T = struct\n  let a = 1\nend\n"),
+            "\
+module M
+  value_head (X : S) : T
+  declaration_body declaration_body
+    structure structure
+      value a
+        value_body 1
+"
+        );
+    }
+
+    #[test]
+    fn small_differences_in_structure_are_seen() {
+        for (old, new) in [
+            ("let a = 1 and b = a\n", "let a = 1 let b = a\n"),
+            ("let f () = let a = 1 in let b = a in b\n", "let f () = let a = 1 and b = a in b\n"),
+            ("let f x = x\n", "let rec f x = x\n"),
+            ("let f () = let* a = b in a\n", "let f () = let a = b in a\n"),
+            ("let%lwt a = b\n", "let a = b\n"),
+            ("type t = A and u = B\n", "type t = A type u = B\n"),
+            ("let f () = for i = 1 to 9 do g i done\n", "let f () = for i = 1 downto 9 do g i done\n"),
+            ("let f () = if a then b; c\n", "let f () = if a then (b; c)\n"),
+            ("let f () = a; b\n", "let f () = a b\n"),
+            ("let f = function A -> 1 | B -> 2\n", "let f = function A | B -> 2\n"),
+            ("type t = { a : int }\n", "type t = { mutable a : int }\n"),
+            ("type t = A of int * int\n", "type t = A of (int * int)\n"),
+            ("module M = struct let a = 1 end\n", "module M : S = struct let a = 1 end\n"),
+            ("let f () = match a with b -> c\n", "let f () = try a with b -> c\n"),
+            ("class c = object method m = 1 end\n", "class c = object method! m = 1 end\n"),
+            ("class c = object method m = 1 end\n", "class c = object method private m = 1 end\n"),
+            ("let a = (b : t)\n", "let a = (b :> t)\n"),
+            ("let a = b [@inline]\n", "let a = b\n"),
+            // `=!` is one token for `lex` and two for the grammar.
+            ("let x =!r\n", "let x = r\n"),
+            ("let x =~-r\n", "let x = r\n"),
+            ("let x = {|->|}\n", "let x = {| -> |}\n"),
+            ("let x = {|;;|}\n", "let x = {|;|}\n"),
+            ("let f () = x.a <-!r\n", "let f () = x.a <- r\n"),
+            ("class c = object method m =!r end\n", "class c = object method m = r end\n"),
+        ] {
+            for source in [old, new] {
+                assert!(parse_syntax(source, "a.ml").is_some(), "{source}");
+            }
+            assert_changed(old, new);
+        }
+    }
+
+    /// Takes every token out of a file in turn. The rest either has a syntax error or another
+    /// tree, except for the separators that OCaml does not need.
+    #[test]
+    fn no_token_is_lost() {
+        let source = "open! Base\ntype 'a t = { mutable x : 'a; y : int } [@@deriving eq]\nand u = A | B of int * u | C of { z : u }\n\
+exception E of string\nexternal id : 'a -> 'a = \"%identity\"\nmodule type S = sig val v : int end\n\
+module M (X : S) : S with type t = X.t = struct include X let v = X.v + 1 end\n\
+let rec f ?(a = 1) ~b (c, d) : int = let* e = g ~b and* h = c in\n  if a >= e && not d then (log \"a\"; h) else begin match e with 1 | 2 when d -> !r | _ -> r := 3; -4 end\n\
+and k = fun x -> List.map ~f:(fun y -> let z = y.x in z, [x; 1]) [| 'c'; x.(0) |]\n\
+let () = try for i = 0 to 9 do incr i done; while true do () done with Not_found | E _ -> raise (E {|q|})\n\
+class virtual c x = object (self) inherit d x as super val mutable n = x method private m y = self#n + y initializer go () end\n";
+        assert!(parse_syntax(source, "a.ml").is_some());
+        let whole = root_of(source).structural_hash;
+        let lines: Vec<&str> = source.split('\n').collect();
+        let mut compared = 0;
+        for token in lex(source) {
+            let (row, from, to) = (token.line as usize, token.col as usize, token.end_col as usize);
+            let line = format!("{} {}", &lines[row][..from], &lines[row][to..]);
+            let mut changed = lines.clone();
+            changed[row] = &line;
+            let changed = changed.join("\n");
+            if parse_syntax(&changed, "a.ml").is_some() {
+                compared += 1;
+                assert_ne!(root_of(&changed).structural_hash, whole, "without {:?} in {}", token.text, lines[row]);
+            }
+        }
+        assert!(compared > 60, "{compared}");
+    }
+
+    #[test]
+    fn deep_nesting_is_read_and_stays_shallow() {
+        for (open, close) in [("(", ")"), ("f (", ")"), ("if a then b else ", ""), ("fun x -> ", ""), ("let a = 1 in ", ""), ("begin match a with b -> ", " end")] {
+            let source = |inner: &str| format!("let x = {}{inner}{}\nlet y = 1\n", open.repeat(150), close.repeat(150));
+            assert!(parse_syntax(&source("1"), "a.ml").is_some(), "{open}");
+            let out = parse_ocaml(&source("1"));
+            // `from_str` stops at 128 levels.
+            let tree: SemanticNode = serde_json::from_str(&out).expect(open);
+            assert_eq!(tree.children.len(), 2, "{open}");
+            assert_changed(&source("1"), &source("2"));
+        }
+    }
+
+    #[test]
+    fn a_file_with_a_syntax_error_says_so() {
+        assert!(find(&root_of("let x = (1\n"), "ERROR").is_some());
+        assert!(find(&root_of("let x = (1)\n"), "ERROR").is_none());
+        let named = |name: &str| -> SemanticNode { serde_json::from_str(&parse_named("let x = 1\n", name)).unwrap() };
+        assert!(find(&named("a.ml"), "ERROR").is_none());
+        assert!(find(&named("a.mli"), "ERROR").is_some());
+        assert!(find(&named(""), "ERROR").is_none());
     }
 }
