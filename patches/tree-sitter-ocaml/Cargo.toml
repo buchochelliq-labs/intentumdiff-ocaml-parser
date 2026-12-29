@@ -1,0 +1,21 @@
+[package]
+name = "tree-sitter-ocaml"
+version = "0.25.0"
+edition = "2021"
+license = "MIT"
+description = "OCaml grammar for tree-sitter"
+repository = "https://github.com/tree-sitter/tree-sitter-ocaml"
+# Patched: grammar C sources pre-compiled to lib/libtree_sitter_ocaml.a for wasm32-wasip2
+# (zig cc, see README.md). Native builds compile the C sources.
+build = "build.rs"
+autolib = false
+
+[lib]
+name = "tree_sitter_ocaml"
+path = "bindings/rust/lib.rs"
+
+[dependencies.tree-sitter-language]
+version = "0.1"
+
+[build-dependencies]
+cc = "1"
