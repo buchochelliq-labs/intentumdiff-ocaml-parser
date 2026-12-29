@@ -148,6 +148,16 @@ fn code_children(node: Node<'_>) -> Vec<Node<'_>> {
     node.children(&mut cursor).filter(|child| child.kind() != "comment").collect()
 }
 
+fn is_parameter(node: &Node<'_>) -> bool {
+    matches!(node.kind(), "parameter" | "abstract_type")
+}
+
+/// `let f x = …`, `let f = fun x -> …` and `let f = function …`.
+fn is_function(binding: Node<'_>) -> bool {
+    let is_lambda = |body: Node<'_>| matches!(body.kind(), "fun_expression" | "function_expression");
+    code_children(binding).iter().any(is_parameter) || binding.child_by_field_name("body").is_some_and(is_lambda)
+}
+
 struct Reader<'a> {
     tokens: &'a [Token],
     structured: HashSet<usize>,
@@ -294,11 +304,15 @@ impl Reader<'_> {
             let keywords = before..range.start;
             before = range.end;
             recursive |= self.tokens[keywords.clone()].iter().any(|token| token.text == "rec");
-            let node_type = if recursive { "recursive_value" } else { "value" };
             let pattern = binding.child_by_field_name("pattern").map_or(range.start..range.start, |name| self.range(name));
             let body = binding.child_by_field_name("body");
             if pattern.len() == 1 && self.tokens[pattern.start].is_ident() {
-                out.extend(self.binding(node_type, keywords, pattern.start, range, body, depth));
+                let node_type = match (is_function(binding), recursive) {
+                    (true, _) => "function_definition",
+                    (false, true) => "recursive_value",
+                    (false, false) => "value",
+                };
+                out.extend(self.binding(node_type, keywords, pattern.start, binding, body, depth));
                 continue;
             }
             // `let () = …` and `let (a, b) = …` bind no name that could stand for them.
@@ -316,32 +330,45 @@ impl Reader<'_> {
         }
     }
 
-    /// The definition of the name at `name`, whose keywords are `keywords` and whose tokens
-    /// from the name on end with `range`.
+    /// The definition `node` of the name at `name`, whose keywords are `keywords`.
     fn binding(
         &self,
         node_type: &str,
         keywords: Range<usize>,
         name: usize,
-        range: Range<usize>,
+        node: Node<'_>,
         body: Option<Node<'_>>,
         depth: usize,
     ) -> Option<Part> {
         let mut children = Vec::new();
-        // `let` and `rec` are in the node type.
-        let said = |token: &Token| matches!(token.text.as_str(), "let" | "rec" | "method");
-        let modifiers = canonical(&self.tokens[keywords.clone()].iter().filter(|token| !said(token)).cloned().collect::<Vec<_>>());
-        if !modifiers.is_empty() {
-            children.extend(self.container("declaration_modifiers", &modifiers, keywords, Vec::new()));
+        let range = self.range(node);
+        // What the node type says.
+        let said = |token: &Token| {
+            matches!(token.text.as_str(), "let" | "method") || token.text == "rec" && node_type == "recursive_value"
+        };
+        let unsaid: Vec<usize> = keywords.filter(|index| !said(&self.tokens[*index])).collect();
+        if let (Some(first), Some(last)) = (unsaid.first(), unsaid.last()) {
+            let modifiers: Vec<Token> = unsaid.iter().map(|index| self.tokens[*index].clone()).collect();
+            children.extend(self.container("declaration_modifiers", &canonical(&modifiers), *first..last + 1, Vec::new()));
+        }
+        let mut head = name + 1;
+        let parameters: Vec<_> = code_children(node).into_iter().filter(is_parameter).map(|child| self.range(child)).collect();
+        if let (Some(first), Some(last)) = (parameters.first(), parameters.last()) {
+            if first.start == head {
+                head = last.end;
+                let list = first.start..last.end;
+                let each = parameters.into_iter().filter_map(|range| self.leaf("parameter", range)).collect();
+                children.extend(self.container("parameters", "parameters", list, each));
+            }
         }
         if let Some(body) = body {
             let code = self.range(body);
             // The token before the body is its `=`.
-            children.extend(self.leaf("value_head", name + 1..code.start.saturating_sub(1).max(name + 1)));
+            children.extend(self.leaf("value_head", head..code.start.saturating_sub(1).max(head)));
             children.extend(self.body("value_body", body, depth));
             children.extend(self.leaf("ocaml_statement", code.end..range.end));
         } else {
-            children.extend(self.leaf("value_head", name + 1..range.end));
+            children.extend(self.leaf("value_head", head..range.end));
         }
         self.container(node_type, &self.tokens[name].text, name..name + 1, children)
     }
@@ -353,7 +380,7 @@ impl Reader<'_> {
         let equals = children.iter().position(|child| child.kind() == "=");
         match (name, equals.and_then(|equals| children.get(equals + 1))) {
             (Some(name), Some(body)) => {
-                self.binding("method_definition", range.start..name, name, range, Some(*body), depth)
+                self.binding("method_definition", range.start..name, name, node, Some(*body), depth)
             }
             _ => self.part(node, depth),
         }

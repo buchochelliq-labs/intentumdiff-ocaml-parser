@@ -951,19 +951,49 @@ val save : user -> unit
         assert_eq!(
             outline("let first a =\n  log a;\n  a + 1\n\nlet second a =\n  let b = a in\n  b * 2\n"),
             "\
-value first
-  value_head a
+function_definition first
+  parameters parameters
+    parameter a
   value_body value_body
     ocaml_statement log a
     ocaml_statement a + 1
-value second
-  value_head a
+function_definition second
+  parameters parameters
+    parameter a
   value_body value_body
     value b
       value_body a
     ocaml_statement b * 2
 "
         );
+    }
+
+    #[test]
+    fn a_binding_with_parameters_is_a_function() {
+        assert_eq!(
+            outline("let rec f x ~y : int = 1 and g = function A -> 2\nlet rec a = b\n"),
+            "\
+function_definition f
+  declaration_modifiers rec
+  parameters parameters
+    parameter x
+    parameter ~y
+  value_head : int
+  value_body 1
+function_definition g
+  declaration_modifiers and
+  value_body value_body
+    function_expression function_expression
+      match_case A
+        ocaml_statement 2
+recursive_value a
+  value_body b
+"
+        );
+        // The node of a keyword covers that keyword only.
+        let root = root_of("let rec f x = x\n");
+        let position = find(&root, "declaration_modifiers").unwrap().position.clone();
+        assert_eq!((position.start_col, position.end_col), (4, 7));
     }
 
     #[test]
@@ -981,8 +1011,9 @@ value second
         assert_eq!(
             outline("let f x = match x with Some y when y > 0 -> y | _ -> 0\n"),
             "\
-value f
-  value_head x
+function_definition f
+  parameters parameters
+    parameter x
   value_body value_body
     match_expression match_expression
       ocaml_statement x
